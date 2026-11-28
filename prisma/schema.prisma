@@ -1,0 +1,273 @@
+// FoodHub — multi-tenant food marketplace
+// Every business table carries a tenantId; all queries are scoped by it.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  SUPER_ADMIN // platform operator, tenantId = null
+  ADMIN       // tenant administrator
+  OWNER       // restaurant owner
+  RIDER       // delivery rider
+  CUSTOMER
+}
+
+enum OrderStatus {
+  PLACED      // customer submitted the order
+  RECEIVED    // restaurant accepted it
+  PREPARING   // kitchen is cooking
+  READY       // packed, waiting for rider pickup
+  DISPATCHED  // rider picked it up, on the way
+  DELIVERED
+  CANCELLED
+}
+
+enum PaymentMethod {
+  COD
+  CARD
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+}
+
+model Tenant {
+  id               String   @id @default(cuid())
+  slug             String   @unique
+  name             String
+  tagline          String?
+  domain           String?  @unique // optional custom domain
+  brandColor       String   @default("#ff5a1f")
+  currencySymbol   String   @default("$")
+  deliveryFeeCents Int      @default(299)
+  taxRateBp        Int      @default(800) // basis points: 800 = 8.00%
+  centerLat        Float    @default(37.7749)
+  centerLng        Float    @default(-122.4194)
+  active           Boolean  @default(true)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  users       User[]
+  restaurants Restaurant[]
+  categories  Category[]
+  foods       FoodItem[]
+  orders      Order[]
+}
+
+model User {
+  id           String   @id @default(cuid())
+  tenantId     String? // null only for SUPER_ADMIN
+  email        String
+  name         String
+  phone        String?
+  passwordHash String
+  role         Role     @default(CUSTOMER)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  tenant        Tenant?        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sessions      Session[]
+  restaurants   Restaurant[]   @relation("RestaurantOwner")
+  categories    Category[]
+  orders        Order[]        @relation("CustomerOrders")
+  deliveries    Order[]        @relation("RiderOrders")
+  riderLocation RiderLocation?
+
+  @@unique([tenantId, email])
+  @@index([email])
+  @@index([tenantId, role])
+}
+
+// One row per logged-in device. The refresh token is stored hashed and rotated on every use.
+model Session {
+  id            String    @id // also the "sid" claim in both JWTs
+  userId        String
+  tenantId      String?
+  tokenHash     String // sha256 of the current refresh token
+  prevTokenHash String? // previous token, accepted briefly to survive multi-tab races
+  rotation      Int       @default(0)
+  rotatedAt     DateTime?
+  userAgent     String?
+  ip            String?
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  createdAt     DateTime  @default(now())
+  lastUsedAt    DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model Restaurant {
+  id          String   @id @default(cuid())
+  tenantId    String
+  ownerId     String?
+  name        String
+  slug        String
+  description String?
+  cuisine     String   @default("Mixed")
+  emoji       String   @default("🍽️")
+  image       String?
+  address     String
+  lat         Float
+  lng         Float
+  rating      Float    @default(4.5)
+  prepTimeMin Int      @default(20)
+  isOpen      Boolean  @default(true)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  tenant Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  owner  User?      @relation("RestaurantOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+  foods  FoodItem[]
+  orders Order[]
+
+  @@unique([tenantId, slug])
+  @@index([tenantId, active])
+  @@index([ownerId])
+}
+
+model Category {
+  id          String   @id @default(cuid())
+  tenantId    String
+  ownerId     String? // null = tenant-wide (admin managed); set = created by a restaurant owner
+  name        String
+  slug        String
+  description String?
+  emoji       String   @default("🍴")
+  image       String?
+  sortOrder   Int      @default(0)
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  tenant Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  owner  User?      @relation(fields: [ownerId], references: [id], onDelete: SetNull)
+  foods  FoodItem[]
+
+  @@unique([tenantId, slug])
+  @@index([tenantId, active, sortOrder])
+}
+
+model FoodItem {
+  id           String   @id @default(cuid())
+  tenantId     String
+  restaurantId String
+  categoryId   String
+  name         String
+  description  String   @default("")
+  priceCents   Int
+  emoji        String   @default("🍽️")
+  image        String?
+  isVeg        Boolean  @default(false)
+  spicy        Int      @default(0) // 0..3
+  calories     Int?
+  prepTimeMin  Int      @default(15)
+  rating       Float    @default(4.5)
+  featured     Boolean  @default(false)
+  available    Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  tenant     Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  restaurant Restaurant  @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  category   Category    @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  orderItems OrderItem[]
+
+  @@index([tenantId, categoryId])
+  @@index([tenantId, restaurantId])
+  @@index([tenantId, featured])
+}
+
+model Order {
+  id               String        @id @default(cuid())
+  tenantId         String
+  number           String
+  customerId       String
+  restaurantId     String
+  riderId          String?
+  status           OrderStatus   @default(PLACED)
+  paymentMethod    PaymentMethod @default(COD)
+  paymentStatus    PaymentStatus @default(PENDING)
+  subtotalCents    Int
+  deliveryFeeCents Int
+  taxCents         Int
+  totalCents       Int
+  address          String
+  lat              Float
+  lng              Float
+  phone            String?
+  notes            String?
+  etaMinutes       Int           @default(30)
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+  deliveredAt      DateTime?
+
+  tenant     Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  customer   User         @relation("CustomerOrders", fields: [customerId], references: [id], onDelete: Restrict)
+  rider      User?        @relation("RiderOrders", fields: [riderId], references: [id], onDelete: SetNull)
+  restaurant Restaurant   @relation(fields: [restaurantId], references: [id], onDelete: Restrict)
+  items      OrderItem[]
+  events     OrderEvent[]
+
+  @@unique([tenantId, number])
+  @@index([tenantId, status, createdAt])
+  @@index([customerId, createdAt])
+  @@index([riderId, status])
+  @@index([restaurantId, status])
+}
+
+model OrderItem {
+  id             String  @id @default(cuid())
+  orderId        String
+  foodId         String?
+  name           String
+  emoji          String  @default("🍽️")
+  unitPriceCents Int
+  quantity       Int
+
+  order Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  food  FoodItem? @relation(fields: [foodId], references: [id], onDelete: SetNull)
+
+  @@index([orderId])
+}
+
+// Append-only status history — powers the tracking timeline.
+model OrderEvent {
+  id        String      @id @default(cuid())
+  orderId   String
+  status    OrderStatus
+  note      String?
+  actorId   String?
+  createdAt DateTime    @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([orderId, createdAt])
+}
+
+// Latest known position of each rider (upserted by the rider console).
+model RiderLocation {
+  id        String   @id @default(cuid())
+  riderId   String   @unique
+  lat       Float
+  lng       Float
+  heading   Float    @default(0)
+  speedKmh  Float?
+  updatedAt DateTime @updatedAt
+
+  rider User @relation(fields: [riderId], references: [id], onDelete: Cascade)
+}
