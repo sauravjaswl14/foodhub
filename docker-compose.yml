@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: foodhub
+      POSTGRES_PASSWORD: foodhub
+      POSTGRES_DB: foodhub
+    ports:
+      - "5432:5432"
+    volumes:
+      - foodhub_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U foodhub"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  foodhub_pg:
